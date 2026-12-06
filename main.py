@@ -124,9 +124,9 @@ def scene_skyline(d, box, sky_top, sky_bot, sun=True, smoke=True):
         x += bw
     if smoke:
         sx, sy = x0 + (x1 - x0) * 0.30, base - h * 0.62
-        for i, r in enumerate([7, 10, 13, 16, 19]):
-            d.ellipse([sx + i * 7 - r, sy - i * 8 - r, sx + i * 7 + r, sy - i * 8 + r],
-                      fill=(120, 118, 122))
+        for i, r in enumerate([4, 6, 8, 10, 12]):
+            d.ellipse([sx + i * 9 - r, sy - i * 9 - r, sx + i * 9 + r, sy - i * 9 + r],
+                      fill=(150, 148, 152))
         d.polygon([(sx - 3, sy + 14), (sx + 5, sy + 14), (sx + 1, sy - 2)], fill=(230, 120, 60))
 
 
@@ -200,8 +200,8 @@ def scene_tower(d, box):
     w, h = x1 - x0, y1 - y0
     d.rectangle(box, fill=(200, 216, 228))
     cx = x0 + w * 0.5
-    d.polygon([(cx - w * 0.16, y1), (cx, y0 + h * 0.08), (cx + w * 0.16, y1)], fill=(70, 90, 115))
-    d.polygon([(cx - w * 0.07, y1), (cx, y0 + h * 0.30), (cx + w * 0.07, y1)], fill=(120, 150, 180))
+    d.polygon([(cx - w * 0.16, y1), (cx, y0 + h * 0.16), (cx + w * 0.16, y1)], fill=(70, 90, 115))
+    d.polygon([(cx - w * 0.07, y1), (cx, y0 + h * 0.36), (cx + w * 0.07, y1)], fill=(120, 150, 180))
     d.ellipse([cx - 6, y0 + h * 0.34, cx + 6, y0 + h * 0.34 + 12], fill=(244, 197, 96))
     d.rectangle([x0 + w * 0.06, y0 + h * 0.55, x0 + w * 0.22, y1], fill=(90, 105, 125))
     d.rectangle([x0 + w * 0.78, y0 + h * 0.48, x0 + w * 0.94, y1], fill=(90, 105, 125))
@@ -238,7 +238,7 @@ def scene_govt(d, box):
         cx = x0 + w * (0.18 + i * 0.115)
         d.rectangle([cx, y0 + h * 0.38, cx + w * 0.05, y0 + h * 0.82], fill=(240, 236, 224), outline=(150, 145, 130))
     d.rectangle([x0 + w * 0.08, y0 + h * 0.82, x0 + w * 0.92, y0 + h * 0.90], fill=(90, 90, 105))
-    ccx, ccy, r = x0 + w * 0.5, y0 + h * 0.22, h * 0.085
+    ccx, ccy, r = x0 + w * 0.5, y0 + h * 0.20, h * 0.12
     d.ellipse([ccx - r, ccy - r, ccx + r, ccy + r], fill=(255, 253, 247), outline=(176, 42, 42), width=2)
     d.line([(ccx, ccy), (ccx, ccy - r * 0.7)], fill=(26, 26, 46), width=2)
     d.line([(ccx, ccy), (ccx + r * 0.55, ccy + r * 0.3)], fill=(26, 26, 46), width=2)
@@ -389,6 +389,11 @@ def render_page(data, out_path):
     sub_f = F(SANS_B, 15)
     sw = d.textlength(sub, font=sub_f)
     d.text(((W - sw) / 2, 96), sub, font=sub_f, fill=MUTED)
+    side_f = F(SANS_B, 10.5)
+    d.text((M, 54), "ONE-PAGE\nEDITION", font=side_f, fill=MUTED)
+    right = "No. 2026-12-06"
+    rw = d.textlength(right, font=side_f)
+    d.text((W - M - rw, 54), right + "\nWORLD NEWS", font=side_f, fill=MUTED)
     d.line([(M, 122), (W - M, 122)], fill=RULE, width=3)
     d.line([(M, 128), (W - M, 128)], fill=RULE, width=1)
 
@@ -397,65 +402,81 @@ def render_page(data, out_path):
     lx, ly = M, 140
     lw = 592
     y = kicker(d, "Lead story · " + lead["kicker"], lx, ly)
-    hf = fit_font(d, lead["headline"], SERIF_B, 39, lw, 3, min_size=30)
-    y = draw_wrapped(d, lead["headline"], hf, lx, y, lw, INK, leading=int(hf.size * 1.14), max_lines=3)
+    hf = fit_font(d, lead["headline"], SERIF_B, 37, lw, 3, min_size=30)
+    y = draw_wrapped(d, lead["headline"], hf, lx, y, lw, INK, leading=int(hf.size * 1.10), max_lines=3)
     y += 5
-    y = draw_wrapped(d, lead["body"], F(SERIF, 15), lx, y, lw, (45, 45, 60), leading=20, max_lines=6)
+    body_f = F(SERIF, 15)
+    cap_f = F(SERIF_B, 46)
+    cap = lead["body"][0]
+    rest = lead["body"][1:]
+    cap_w = int(d.textlength(cap, font=cap_f)) + 8
+    d.text((lx, y - 4), cap, font=cap_f, fill=RED)
+    lines = wrap(d, rest, body_f, lw - cap_w)
+    head_lines, tail = lines[:3], " ".join(lines[3:])
+    yy = y
+    for ln in head_lines:
+        d.text((lx + cap_w, yy), ln, font=body_f, fill=(45, 45, 60))
+        yy += 19
+    y = draw_wrapped(d, tail, body_f, lx, yy, lw, (45, 45, 60), leading=19, max_lines=3)
     y += 4
     source_line(d, lead["source"], data["date_str"], lx, y, size=13)
     # lead scene panel
     px0, py0, px1, py1 = M + lw + 18, 140, W - M, 140 + 222
     SCENES[lead["scene"]](d, (px0, py0, px1, py1))
     d.rectangle([px0, py0, px1, py1], outline=CARD_LINE, width=1)
-    draw_wrapped(d, lead["caption"], F(SANS, 11.5), px0, py1 + 5, px1 - px0, MUTED, leading=15, max_lines=2)
+    d.rectangle([px0, py1 + 5, px0 + 3, py1 + 33], fill=RED)
+    draw_wrapped(d, lead["caption"], F(SANS, 11.5), px0 + 9, py1 + 5, px1 - px0 - 9, MUTED, leading=15, max_lines=2)
 
-    grid_top = 436
+    grid_top = 428
     d.line([(M, grid_top - 5), (W - M, grid_top - 5)], fill=CARD_LINE, width=1)
 
     # cards: 3 cols x 2 rows
     cards = data["cards"]
     cols, rows = 3, 2
-    gap = 12
+    gap = 10
     cw = (W - 2 * M - gap * (cols - 1)) // cols
-    ch = 202
+    ch = 208
     for idx, card in enumerate(cards[:6]):
         r, c = divmod(idx, cols)
         cx = M + c * (cw + gap)
         cy = grid_top + r * (ch + gap)
         d.rounded_rectangle([cx, cy, cx + cw, cy + ch], radius=8, fill=CARD_BG, outline=CARD_LINE, width=1)
-        sx0, sy0, sx1, sy1 = cx + 8, cy + 8, cx + cw - 8, cy + 46
+        sx0, sy0, sx1, sy1 = cx + 8, cy + 8, cx + cw - 8, cy + 62
         SCENES[card["scene"]](d, (sx0, sy0, sx1, sy1))
         d.rectangle([sx0, sy0, sx1, sy1], outline=CARD_LINE, width=1)
-        tx, ty = cx + 10, sy1 + 6
+        tx, ty = cx + 10, sy1 + 5
         ty = kicker(d, card["kicker"], tx, ty, size=10.5)
         hf = fit_font(d, card["headline"], SERIF_B, 18, cw - 20, 2, min_size=14)
-        ty = draw_wrapped(d, card["headline"], hf, tx, ty, cw - 20, INK, leading=int(hf.size * 1.16), max_lines=2)
-        ty += 3
+        ty = draw_wrapped(d, card["headline"], hf, tx, ty, cw - 20, INK, leading=int(hf.size * 1.12), max_lines=2)
+        ty += 2
         bf = F(SANS, 12.5)
         while len(wrap(d, card["body"], bf, cw - 20)) > 4 and bf.size > 10.5:
             bf = F(SANS, bf.size - 0.5)
-        draw_wrapped(d, card["body"], bf, tx, ty, cw - 20, (55, 55, 68), leading=15.5, max_lines=4)
+        draw_wrapped(d, card["body"], bf, tx, ty, cw - 20, (55, 55, 68), leading=14.5, max_lines=4)
         src = "Source: " + card["source"] + "  ·  " + data["date_short"]
         sf = F(SANS_B, 11)
         while d.textlength(src, font=sf) > cw - 20 and sf.size > 9:
             sf = F(SANS_B, sf.size - 1)
-        d.text((tx, cy + ch - 21), src, font=sf, fill=TEAL)
+        d.line([(tx, cy + ch - 25), (cx + cw - 10, cy + ch - 25)], fill=CARD_LINE, width=1)
+        d.text((tx, cy + ch - 19), src, font=sf, fill=TEAL)
 
     # briefs
-    by = grid_top + 2 * ch + gap + 14
+    by = grid_top + 2 * ch + gap + 12
     d.line([(M, by), (W - M, by)], fill=RULE, width=2)
-    by += 7
-    d.text((M, by), "IN BRIEF", font=F(SANS_B, 15), fill=RED)
-    by += 23
+    d.rounded_rectangle([M, by + 4, W - M, H - 44], radius=8, fill=(252, 248, 238))
+    d.line([(W // 2, by + 34), (W // 2, H - 52)], fill=CARD_LINE, width=1)
+    by += 9
+    d.text((M + 10, by), "IN BRIEF", font=F(SANS_B, 15), fill=RED)
+    by += 22
     briefs = data["briefs"]
-    col_w = (W - 2 * M - 18) // 2
+    col_w = (W - 2 * M - 38) // 2
     per_col = (len(briefs) + 1) // 2
-    bf = F(SANS, 12)
-    bfb = F(SANS_B, 12)
+    bf = F(SANS, 11.5)
+    bfb = F(SANS_B, 11.5)
     for i, b in enumerate(briefs):
         col, row = divmod(i, per_col)
-        bx = M + col * (col_w + 18)
-        yy = by + row * 29
+        bx = M + 10 + col * (col_w + 18)
+        yy = by + row * 28
         head = b["head"] + " "
         d.text((bx, yy), "•", font=bfb, fill=RED)
         hx = bx + 12
@@ -473,7 +494,7 @@ def render_page(data, out_path):
         d.text((hx + hw, yy), first, font=bf, fill=(55, 55, 68))
         rem = rest[len(first):].strip()
         if rem:
-            draw_wrapped(d, rem, bf, hx, yy + 15, col_w - 12, (55, 55, 68), leading=15, max_lines=1)
+            draw_wrapped(d, rem, bf, hx, yy + 14, col_w - 12, (55, 55, 68), leading=14, max_lines=1)
 
     # footer
     fy = H - 28
