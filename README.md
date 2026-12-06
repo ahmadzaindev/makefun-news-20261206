@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-nenkmaulana98-ops-today-s-news-in-one-image-sum-up-b7b495f1/ahmadzaindev/makefun-news-20261206/rank.svg)](https://make.fun/bounty/u-nenkmaulana98-ops-today-s-news-in-one-image-sum-up-b7b495f1/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-nenkmaulana98-ops-today-s-news-in-one-image-sum-up-b7b495f1)
 [![reward](https://make.fun/badge/u-nenkmaulana98-ops-today-s-news-in-one-image-sum-up-b7b495f1/ahmadzaindev/makefun-news-20261206/reward.svg)](https://make.fun/bounty/u-nenkmaulana98-ops-today-s-news-in-one-image-sum-up-b7b495f1?utm_source=github&utm_medium=readme&utm_campaign=u-nenkmaulana98-ops-today-s-news-in-one-image-sum-up-b7b495f1)
 
-A Python program that renders one 1024×1024 PNG newspaper front page — "The World Today" — summing up the world news of Sunday, 6 December 2026 (UTC). One lead story (Israel says it killed Hamas's military chief in an overnight Gaza strike) with a drawn skyline scene, six story cards with small hand-drawn scenes, and an "In brief" strip. Every story on the page names its news source and the date 6 December 2026. All artwork is drawn with PIL shapes in `main.py`; no third-party images are used. Fonts (DejaVu, freely licensed) are bundled in `fonts/` so the page renders identically offline.
+A Python program that renders one 1024×1024 PNG newspaper front page — "The World Today" — summing up the world news of Sunday, 6 December 2026 (UTC). One lead story (Israel says it killed Hamas's military chief in an overnight Gaza strike) with a drawn skyline scene, six story cards with small hand-drawn scenes, and an "In brief" strip. Every story on the page names its news source and the date 6 December 2026. All artwork is drawn with hand-written shapes in `main.py`; no third-party images are used. The renderer uses only the Python standard library (bytearray framebuffer, custom drawing primitives, and a hand-written PNG encoder), so it runs in a bare `python:3.13-slim` image with no Pillow and no system fonts. Text is rendered from `glyphs.py`, a pre-rendered glyph atlas generated locally from the bundled DejaVu fonts (freely licensed) in `fonts/` by `tools/make_glyphs.py`; the fonts are kept in the repo for transparency and regeneration, but are not needed at runtime.
 
 ## Stories and sources (all 6 December 2026)
 
@@ -20,7 +20,13 @@ A Python program that renders one 1024×1024 PNG newspaper front page — "The W
 ## Run it
 
 ```sh
-python3 main.py   # writes /output/entry.png when /output exists, else ./entry.png
+python3 main.py   # writes $MAKEFUN_OUTPUT_DIR/entry.png, else /output/entry.png when /output exists, else ./entry.png
+```
+
+Only the Python standard library is required. To regenerate the glyph atlas after changing font sizes (needs Pillow, locally only):
+
+```sh
+python3 tools/make_glyphs.py
 ```
 
 ---

@@ -3,14 +3,28 @@
 
 Renders a 1024x1024 PNG newspaper-style page: masthead, one lead story with an
 illustrated scene, six story cards with small drawn scenes, and an "In brief"
-strip. Every story names its news source and date on the page. All artwork is
-drawn with PIL shapes in this file; no third-party images are used.
+strip. Every story names its news source and date on the page.
+
+The renderer uses ONLY the Python standard library: a bytearray framebuffer,
+hand-written drawing primitives (rectangles, ellipses, polygons, arcs,
+rounded rectangles, thick lines), a pre-rendered glyph atlas in glyphs.py
+(generated locally from the bundled DejaVu fonts by tools/make_glyphs.py),
+and a hand-written PNG encoder (zlib + struct). No Pillow and no system
+fonts are needed at runtime, so this runs in a bare python:3.13-slim image.
+All artwork is drawn with the primitives in this file; no third-party
+images are used.
 """
 
 import os
-import textwrap
+import sys
 
-from PIL import Image, ImageDraw, ImageFont
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import math
+import struct
+import zlib
+
+import glyphs as _glyphs
 
 W = H = 1024
 PAPER = (247, 242, 231)
@@ -25,30 +39,508 @@ CARD_LINE = (205, 196, 175)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-
-def font_path(name):
-    for base in (os.path.join(HERE, "fonts"), HERE,
-                 "/usr/share/fonts/truetype/dejavu",
-                 "/usr/share/fonts/truetype/liberation"):
-        p = os.path.join(base, name)
-        if os.path.exists(p):
-            return p
-    return None
-
-
-def F(name, size):
-    p = font_path(name)
-    if p:
-        return ImageFont.truetype(p, size)
-    return ImageFont.load_default()
-
-
 SERIF_B = "DejaVuSerif-Bold.ttf"
 SERIF = "DejaVuSerif.ttf"
 SANS = "DejaVuSans.ttf"
 SANS_B = "DejaVuSans-Bold.ttf"
 
+_FONT_KEYS = {
+    SERIF_B: "SERIF_B",
+    SERIF: "SERIF",
+    SANS: "SANS",
+    SANS_B: "SANS_B",
+}
 
+
+# ---------------------------------------------------------------- fonts
+class Font:
+    """One (font, size) entry from the pre-rendered glyph atlas."""
+
+    __slots__ = ("name", "size", "glyphs", "kern", "line_height")
+
+    def __init__(self, name, size):
+        key = _FONT_KEYS[name]
+        size_x2 = int(round(size * 2))
+        data = _glyphs.FONTS_DATA.get((key, size_x2))
+        if data is None:  # nearest available size, should not happen
+            available = [s for (k, s) in _glyphs.FONTS_DATA if k == key]
+            size_x2 = min(available, key=lambda s: abs(s - size_x2))
+            data = _glyphs.FONTS_DATA[(key, size_x2)]
+        self.name = name
+        self.size = size_x2 / 2.0
+        self.glyphs = data["glyphs"]
+        self.kern = data["kern"]
+        self.line_height = data["line_height"]
+
+
+_FONT_CACHE = {}
+
+
+def F(name, size):
+    cache_key = (name, int(round(size * 2)))
+    font = _FONT_CACHE.get(cache_key)
+    if font is None:
+        font = Font(name, size)
+        _FONT_CACHE[cache_key] = font
+    return font
+
+
+# ---------------------------------------------------------------- canvas
+def _r(v):
+    return int(round(v))
+
+
+def _i(v):
+    # PIL converts float shape coordinates with int() truncation.
+    return int(v)
+
+
+class Draw:
+    """Minimal drawing surface with the subset of the PIL ImageDraw API
+    this page uses, implemented on a bytearray RGB framebuffer."""
+
+    def __init__(self, w, h, bg):
+        self.W = w
+        self.H = h
+        self.buf = bytearray(bytes(bg) * (w * h))
+
+    # -- low level -----------------------------------------------------
+    def _span(self, y, x0, x1, c):
+        if y < 0 or y >= self.H:
+            return
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if x1 < 0 or x0 >= self.W:
+            return
+        x0 = max(x0, 0)
+        x1 = min(x1, self.W - 1)
+        off = (y * self.W + x0) * 3
+        self.buf[off:off + 3 * (x1 - x0 + 1)] = bytes(c) * (x1 - x0 + 1)
+
+    def _px(self, x, y, c):
+        if 0 <= x < self.W and 0 <= y < self.H:
+            off = (y * self.W + x) * 3
+            self.buf[off] = c[0]
+            self.buf[off + 1] = c[1]
+            self.buf[off + 2] = c[2]
+
+    # -- shapes --------------------------------------------------------
+    def rectangle(self, xy, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = (_i(v) for v in xy)
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if y0 > y1:
+            y0, y1 = y1, y0
+        if fill is not None:
+            for y in range(y0, y1 + 1):
+                self._span(y, x0, x1, fill)
+        if outline is not None:
+            for i in range(width):
+                self._span(y0 + i, x0, x1, outline)
+                self._span(y1 - i, x0, x1, outline)
+                for y in range(y0, y1 + 1):
+                    self._px(x0 + i, y, outline)
+                    self._px(x1 - i, y, outline)
+
+    def _ellipse_span(self, y, cx, cy, rx, ry):
+        # PIL ellipse model: integer pixel points (x, y) satisfying
+        # ((x-cx)/rx)^2 + ((y-cy)/ry)^2 <= 1 with rx = (x1-x0+1)/2.
+        if rx <= 0 or ry <= 0:
+            return None
+        dy = (y - cy) / ry
+        if dy < -1.0 or dy > 1.0:
+            return None
+        dx = rx * math.sqrt(max(0.0, 1.0 - dy * dy))
+        xa = int(math.ceil(cx - dx))
+        xb = int(math.floor(cx + dx))
+        if xb < xa:
+            return None
+        return xa, xb
+
+    def ellipse(self, xy, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = (_i(v) for v in xy)
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        rx, ry = (x1 - x0 + 1) / 2.0, (y1 - y0 + 1) / 2.0
+        for y in range(y0, y1 + 1):
+            outer = self._ellipse_span(y, cx, cy, rx, ry)
+            if outer is None:
+                continue
+            xa, xb = outer
+            if fill is not None:
+                self._span(y, xa, xb, fill)
+            if outline is not None:
+                inner = self._ellipse_span(y, cx, cy, rx - width, ry - width)
+                if inner is None:
+                    self._span(y, xa, xb, outline)
+                else:
+                    ia, ib = inner
+                    if ia > xa:
+                        self._span(y, xa, ia - 1, outline)
+                    if ib < xb:
+                        self._span(y, ib + 1, xb, outline)
+
+    def _polygon_spans(self, pts):
+        """Scanline spans {y: [(xa, xb), ...]} matching PIL's fill rule:
+        intersections at yc = y + 0.5 (clamped to the bottom vertex row),
+        span from ceil(x_left) to floor(x_right)."""
+        if len(pts) < 3:
+            return {}
+        ys = [p[1] for p in pts]
+        ymin, ymax = min(ys), max(ys)
+        n = len(pts)
+        spans = {}
+        for y in range(int(math.floor(ymin)), int(math.floor(ymax)) + 1):
+            yc = min(y + 0.5, ymax)
+            xs = []
+            for i in range(n):
+                x1, y1 = pts[i]
+                x2, y2 = pts[(i + 1) % n]
+                if y1 == y2:
+                    continue
+                lo, hi = min(y1, y2), max(y1, y2)
+                if (lo <= yc < hi) or (yc == hi and hi == ymax):
+                    xs.append(x1 + (yc - y1) * (x2 - x1) / (y2 - y1))
+            xs.sort()
+            row = []
+            for i in range(0, len(xs) - 1, 2):
+                xa = int(math.ceil(xs[i]))
+                xb = int(math.floor(xs[i + 1]))
+                if xb >= xa:
+                    row.append((xa, xb))
+            if row:
+                spans[y] = row
+        return spans
+
+    @staticmethod
+    def _inner_polygon(pts, width):
+        """Polygon offset inward by width (convex polygons only).
+
+        Returns None for non-convex or degenerate polygons."""
+        n = len(pts)
+        if n < 3 or width <= 0:
+            return None
+        crosses = []
+        for i in range(n):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % n]
+            x3, y3 = pts[(i + 2) % n]
+            crosses.append((x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2))
+        if not (all(c >= 0 for c in crosses) or all(c <= 0 for c in crosses)):
+            return None
+        cx = sum(p[0] for p in pts) / n
+        cy = sum(p[1] for p in pts) / n
+        lines = []  # (px, py, dx, dy) offset edge lines
+        for i in range(n):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % n]
+            dx, dy = x2 - x1, y2 - y1
+            length = math.hypot(dx, dy)
+            if length == 0:
+                return None
+            nx, ny = dy / length, -dx / length
+            mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            if (cx - mx) * nx + (cy - my) * ny < 0:
+                nx, ny = -nx, -ny
+            lines.append((x1 + nx * width, y1 + ny * width, dx, dy))
+        inner = []
+        for i in range(n):
+            px, py, dx, dy = lines[i - 1]
+            qx, qy, ex, ey = lines[i]
+            denom = dx * ey - dy * ex
+            if abs(denom) < 1e-9:
+                return None
+            t = ((qx - px) * ey - (qy - py) * ex) / denom
+            inner.append((px + t * dx, py + t * dy))
+        return inner
+
+    def polygon(self, xy, fill=None, outline=None, width=1):
+        pts = [(float(_i(x)), float(_i(y))) for x, y in xy]
+        if len(pts) < 2:
+            return
+        if fill is not None and len(pts) >= 3:
+            for y, row in self._polygon_spans(pts).items():
+                for xa, xb in row:
+                    self._span(y, xa, xb, fill)
+        if outline is not None and len(pts) >= 3:
+            # PIL polygon outline width grows inward from the boundary.
+            inner = self._inner_polygon(pts, width)
+            if inner is None:
+                for i in range(len(pts)):
+                    x1, y1 = pts[i]
+                    x2, y2 = pts[(i + 1) % len(pts)]
+                    self._segment(x1, y1, x2, y2, outline, width)
+            else:
+                outer_spans = self._polygon_spans(pts)
+                inner_spans = self._polygon_spans(inner)
+                for y, row in outer_spans.items():
+                    cuts = inner_spans.get(y, [])
+                    for xa, xb in row:
+                        segments = [(xa, xb)]
+                        for ca, cb in cuts:
+                            nxt = []
+                            for sa, sb in segments:
+                                if cb < sa or ca > sb:
+                                    nxt.append((sa, sb))
+                                    continue
+                                if ca > sa:
+                                    nxt.append((sa, ca - 1))
+                                if cb < sb:
+                                    nxt.append((cb + 1, sb))
+                            segments = nxt
+                        for sa, sb in segments:
+                            self._span(y, sa, sb, outline)
+
+    def _segment(self, x0, y0, x1, y1, c, width):
+        # PIL thick lines: Bresenham steps along the major axis, each
+        # step painting a perpendicular run of length width. End caps
+        # are flush with the endpoints along the major axis.
+        x0, y0, x1, y1 = _i(x0), _i(y0), _i(x1), _i(y1)
+        x_major = abs(x1 - x0) >= abs(y1 - y0)
+        off = -((width - 1) // 2)
+        dx = abs(x1 - x0)
+        dy = -abs(y1 - y0)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err = dx + dy
+        while True:
+            if width <= 1:
+                self._px(x0, y0, c)
+            elif x_major:
+                for yy in range(y0 + off, y0 + off + width):
+                    self._px(x0, yy, c)
+            else:
+                self._span(y0, x0 + off, x0 + off + width - 1, c)
+            if x0 == x1 and y0 == y1:
+                break
+            e2 = 2 * err
+            if e2 >= dy:
+                err += dy
+                x0 += sx
+            if e2 <= dx:
+                err += dx
+                y0 += sy
+
+    def line(self, xy, fill=None, width=1):
+        if fill is None:
+            return
+        pts = [(float(x), float(y)) for x, y in xy]
+        for i in range(len(pts) - 1):
+            self._segment(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], fill, width)
+
+    def _rr_span(self, y, x0, y0, x1, y1, r):
+        """Pixel span of a rounded rect (inclusive coords) on row y.
+
+        Matches PIL: integer pixel points whose distance to the corner
+        centers (x0+r, y0+r) .. (x1-r, y1-r) is at most r + 0.5."""
+        if y < y0 or y > y1:
+            return None
+        if r <= 0:
+            return x0, x1
+        if y0 + r <= y <= y1 - r:
+            return x0, x1
+        cy = (y0 + r) if y < y0 + r else (y1 - r)
+        dy = y - cy
+        rad = r + 0.5
+        if abs(dy) > rad:
+            return None
+        dx = math.sqrt(max(0.0, rad * rad - dy * dy))
+        xa = int(math.ceil(x0 + r - dx))
+        xb = int(math.floor(x1 - r + dx))
+        if xb < xa:
+            return None
+        return xa, xb
+
+    def rounded_rectangle(self, xy, radius=0, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = (_i(v) for v in xy)
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if y0 > y1:
+            y0, y1 = y1, y0
+        r = float(radius)
+        for y in range(y0, y1 + 1):
+            outer = self._rr_span(y, x0, y0, x1, y1, r)
+            if outer is None:
+                continue
+            xa, xb = outer
+            if fill is not None:
+                self._span(y, xa, xb, fill)
+            if outline is not None:
+                inner = self._rr_span(y, x0 + width, y0 + width,
+                                       x1 - width, y1 - width,
+                                       max(r - width, 0.0))
+                if inner is None:
+                    self._span(y, xa, xb, outline)
+                else:
+                    ia, ib = inner
+                    if ia > xa:
+                        self._span(y, xa, ia - 1, outline)
+                    if ib < xb:
+                        self._span(y, ib + 1, xb, outline)
+
+    def _arc_points(self, xy, start, end, step_px=0.4):
+        x0, y0, x1, y1 = (_i(v) for v in xy)
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        rx, ry = (x1 - x0) / 2.0, (y1 - y0) / 2.0
+        while end < start:
+            end += 360
+        sweep = math.radians(end - start)
+        steps = max(8, int(sweep * max(rx, ry, 1.0) / step_px))
+        pts = []
+        for i in range(steps + 1):
+            ang = math.radians(start) + sweep * i / steps
+            pts.append((cx + rx * math.cos(ang), cy + ry * math.sin(ang)))
+        return (cx, cy), pts
+
+    def arc(self, xy, start, end, fill=None, width=1):
+        # PIL arc: the band between the outer ellipse and the ellipse
+        # shrunk by width, clipped to the angular sweep. The width
+        # grows inward, so the arc never paints outside its bbox.
+        if fill is None:
+            return
+        x0, y0, x1, y1 = (_i(v) for v in xy)
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        rx, ry = (x1 - x0 + 1) / 2.0, (y1 - y0 + 1) / 2.0
+        while end < start:
+            end += 360
+        for y in range(y0, y1 + 1):
+            outer = self._ellipse_span(y, cx, cy, rx, ry)
+            if outer is None:
+                continue
+            xa, xb = outer
+            inner = self._ellipse_span(y, cx, cy, rx - width, ry - width)
+            if inner is None:
+                band = [(xa, xb)]
+            else:
+                ia, ib = inner
+                band = []
+                if ia > xa:
+                    band.append((xa, ia - 1))
+                if ib < xb:
+                    band.append((ib + 1, xb))
+            for ba, bb in band:
+                for x in range(ba, bb + 1):
+                    ang = math.degrees(math.atan2(y - cy, x - cx)) % 360.0
+                    a = ang
+                    while a < start:
+                        a += 360
+                    if start <= a <= end:
+                        self._px(x, y, fill)
+
+    def pieslice(self, xy, start, end, fill=None, outline=None, width=1):
+        center, pts = self._arc_points(xy, start, end, step_px=2.0)
+        fan = [center] + pts
+        self.polygon(fan, fill=fill)
+        if outline is not None:
+            self.arc(xy, start, end, fill=outline, width=width)
+            self._segment(center[0], center[1], pts[0][0], pts[0][1], outline, width)
+            self._segment(center[0], center[1], pts[-1][0], pts[-1][1], outline, width)
+
+    # -- text ----------------------------------------------------------
+    def textlength(self, text, font=None):
+        if "\n" in text:
+            return max(self.textlength(ln, font) for ln in text.split("\n"))
+        total = 0.0
+        prev = None
+        for ch in text:
+            if prev is not None:
+                total += font.kern.get((prev, ch), 0.0)
+            g = font.glyphs.get(ch) or font.glyphs.get("?") or font.glyphs[" "]
+            total += g[0]
+            prev = ch
+        return total
+
+    def text(self, xy, text, font=None, fill=None):
+        x, y = xy
+        for i, ln in enumerate(text.split("\n")):
+            self._text_line(x, y + i * font.line_height, ln, font, fill)
+
+    def _text_line(self, x, y, text, font, fill):
+        if not text or fill is None:
+            return
+        pen = float(x)
+        prev = None
+        placements = []
+        minx = miny = 1 << 30
+        maxx = maxy = -(1 << 30)
+        for ch in text:
+            if prev is not None:
+                pen += font.kern.get((prev, ch), 0.0)
+            g = font.glyphs.get(ch) or font.glyphs.get("?") or font.glyphs[" "]
+            adv, dx, dy, gw, gh, alpha = g
+            if gw > 0:
+                px = int(round(pen)) + dx
+                py = int(round(y)) + dy
+                placements.append((px, py, gw, gh, alpha))
+                minx = min(minx, px)
+                miny = min(miny, py)
+                maxx = max(maxx, px + gw - 1)
+                maxy = max(maxy, py + gh - 1)
+            pen += adv
+            prev = ch
+        if not placements:
+            return
+        mw = maxx - minx + 1
+        mh = maxy - miny + 1
+        mask = bytearray(mw * mh)
+        for px, py, gw, gh, alpha in placements:
+            ox, oy = px - minx, py - miny
+            for yy in range(gh):
+                mbase = (oy + yy) * mw + ox
+                abase = yy * gw
+                for xx in range(gw):
+                    v = alpha[abase + xx]
+                    if v > mask[mbase + xx]:
+                        mask[mbase + xx] = v
+        fr, fg, fb = fill
+        buf, Wd, Hd = self.buf, self.W, self.H
+        for yy in range(mh):
+            py = miny + yy
+            if py < 0 or py >= Hd:
+                continue
+            mbase = yy * mw
+            bbase = py * Wd * 3
+            for xx in range(mw):
+                a = mask[mbase + xx]
+                if a == 0:
+                    continue
+                px = minx + xx
+                if px < 0 or px >= Wd:
+                    continue
+                off = bbase + px * 3
+                if a == 255:
+                    buf[off] = fr
+                    buf[off + 1] = fg
+                    buf[off + 2] = fb
+                else:
+                    ia = 255 - a
+                    buf[off] = (fr * a + buf[off] * ia + 127) // 255
+                    buf[off + 1] = (fg * a + buf[off + 1] * ia + 127) // 255
+                    buf[off + 2] = (fb * a + buf[off + 2] * ia + 127) // 255
+
+
+# ---------------------------------------------------------------- PNG
+def _chunk(tag, data):
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def write_png(buf, w, h, path):
+    stride = w * 3
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)  # filter type 0 (None) for every scanline
+        raw += buf[y * stride:(y + 1) * stride]
+    idat = zlib.compress(bytes(raw), 9)
+    parts = [b"\x89PNG\r\n\x1a\n",
+             _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))]
+    for i in range(0, len(idat), 65536):
+        parts.append(_chunk(b"IDAT", idat[i:i + 65536]))
+    parts.append(_chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(b"".join(parts))
+
+
+# ---------------------------------------------------------------- text layout
 def wrap(draw, text, font, max_w):
     words = text.split()
     lines, cur = [], ""
@@ -376,8 +868,7 @@ SCENES = {
 
 # ---------------------------------------------------------------- page
 def render_page(data, out_path):
-    img = Image.new("RGB", (W, H), PAPER)
-    d = ImageDraw.Draw(img)
+    d = Draw(W, H, PAPER)
     M = 30
     # masthead
     d.line([(M, 22), (W - M, 22)], fill=RULE, width=2)
@@ -504,7 +995,7 @@ def render_page(data, out_path):
     fw = d.textlength(foot, font=ff)
     d.text(((W - fw) / 2, fy), foot, font=ff, fill=MUTED)
 
-    img.save(out_path, "PNG", optimize=True)
+    write_png(d.buf, W, H, out_path)
     return out_path
 
 
@@ -593,7 +1084,7 @@ DATA = {
 
 
 def main():
-    out_dir = "/output" if os.path.isdir("/output") else HERE
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or ("/output" if os.path.isdir("/output") else HERE)
     out = os.path.join(out_dir, "entry.png")
     render_page(DATA, out)
     print("wrote", out)
